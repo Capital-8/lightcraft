@@ -836,14 +836,14 @@ impl crate::Session {
     /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`]) is not kept, so the
     /// next ordinary render decodes the file again and its `accept` learns it.
     pub fn cache_source_read_only(&mut self, r: &RenderResult) {
-        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some());
+        let teaches = r.loaded.as_ref().and_then(|src| src.file_facts()).is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some());
         if !teaches {
             self.cache_source(r);
         }
     }
 
     /// Keep a finished job's loaded source while its file, RAW interpretation and denoise still match.
-    /// Return the decoder's facts for [`Self::accept`] to correct the catalog with.
+    /// Return the original's decoder facts for [`Self::accept`] to correct the catalog with.
     fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
         let src = r.loaded.as_ref()?;
         let p = self.catalog.photo(r.photo)?;
@@ -855,7 +855,7 @@ impl crate::Session {
             return None;
         }
         self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
-        src.info.as_ref()
+        src.file_facts()
     }
 
     /// Put a loaded source of photo `id` in the cache, when its denoised picture is still the photo's.
@@ -1274,7 +1274,8 @@ pub(crate) struct FrameRead {
 impl FrameRead {
     /// What `source`, this read's, can teach the catalog.
     pub fn learned(&self, source: &super::source::DecodedSource) -> Option<LearnedFacts> {
-        let info = source.info.clone().filter(|_| self.learns)?;
+        // (a Smart Preview's stored facts interpret its pixels only, as for [`super::source::DecodedSource::file_facts`])
+        let info = source.info.clone().filter(|_| self.learns && !source.from_proxy)?;
         Some(LearnedFacts { id: self.id, info, profiles: source.developed_with() })
     }
 
