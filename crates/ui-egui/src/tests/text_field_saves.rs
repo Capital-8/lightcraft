@@ -463,10 +463,12 @@ fn a_refused_save_gives_back_the_photos_a_quit_set_aside() {
         h.app.waiting_import.files = vec!["waiting.jpg".into()];
         GivenUp::take(&mut h.app);
         h.app.quit_confirmed = true;
+        h.app.quit_tasks_confirmed = true;
         h.app.quit_waiting_for_trash = waits_for_trash.then_some(0.0);
         assert!(!h.app.may_close_after_saving_edits(&ctx), "Quit went ahead with refused text typed");
         assert_eq!(h.app.waiting_import.files.is_empty(), waits_for_trash);
         assert_eq!((h.app.quit_confirmed, GivenUp::needs_library(&h.app)), (waits_for_trash, waits_for_trash));
+        assert_eq!(h.app.quit_tasks_confirmed, waits_for_trash);
     }
 }
 
