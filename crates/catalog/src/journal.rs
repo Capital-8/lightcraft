@@ -1979,7 +1979,11 @@ impl Journal {
         // (one still under way, which `wait` gave up on, is done before this one)
         self.reset = None;
         // A crash here leaves old records in the log; they are skipped by seq on load.
-        self.store.write_atomic(LOG, b"").map_err(io)?;
+        if let Err(e) = self.store.write_atomic(LOG, b"") {
+            // the log stays whole: compact again later, not on the next frame
+            self.retry_at_records = self.log_records + self.policy.max_records;
+            return Err(io(e));
+        }
         timing.reset_ms = ms_since(t2);
         timing.total_ms = ms_since(t0);
         timing.blocking_ms = timing.total_ms;
