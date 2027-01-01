@@ -6,7 +6,7 @@ use lightcraft_develop::{
     RedEye, Spot, SpotMode,
 };
 use lightcraft_geom::Point;
-use lightcraft_pipeline::Covered;
+use lightcraft_pipeline::{ColorRangePicker, Covered};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, f64_or, f64_req, has_active, index_req, ok, point, str_param};
@@ -605,24 +605,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(c, e))?;
                 let info = s.source_info(id);
                 let req = lightcraft_pipeline::RenderRequest::fit(384, 384);
+                let picker = ColorRangePicker::new(&src, &info, &d, &req, Some(mid));
                 // (what an area left out: `specks` too small to keep, `capped` for want of room)
                 let (new, specks, capped) = match corner {
                     None => {
-                        let one = lightcraft_pipeline::color_range_sample(&src, &info, &d, &req, at)
-                            .ok_or_else(|| bad(c, "the point is outside the photo"))?;
+                        let one = picker.point(at).ok_or_else(|| bad(c, "the point is outside the photo"))?;
                         (vec![one], false, false)
                     }
                     Some(to) => {
-                        let area = lightcraft_pipeline::color_range_sample_area(
-                            &src,
-                            &info,
-                            &d,
-                            &req,
-                            [at, to],
-                            Covered { colors: near, refine: *refine },
-                            MAX_AREA_SAMPLES.min(room),
-                        )
-                        .ok_or_else(|| bad(c, "the area is outside the photo"))?;
+                        let area = picker
+                            .area([at, to], Covered { colors: near, refine: *refine }, MAX_AREA_SAMPLES.min(room))
+                            .ok_or_else(|| bad(c, "the area is outside the photo"))?;
                         (area.colors, area.specks, area.capped)
                     }
                 };
@@ -1118,7 +1111,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     "op" => "Change Component Mode",
                     a => return Err(bad(c, format!("unknown action {a:?} (invert|duplicate|delete|rename|op)"))),
                 };
-                masks_edit(s, c, label, |masks, active| {
+                // (an interaction follows the component that comes or goes by its place: see `Session::component_edit`)
+                s.component_edit = match action.as_str() {
+                    // (`k` is not checked yet: the edit below refuses one that names no component)
+                    "duplicate" => Some((mid, k.saturating_add(1))),
+                    "delete" => Some((mid, k)),
+                    _ => None,
+                };
+                let out = masks_edit(s, c, label, |masks, active| {
                     let i = find(masks, mid, c)?;
                     let comps = &mut masks[i].components;
                     let comp = comps.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
@@ -1143,7 +1143,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     }
                     Ok(())
-                })
+                });
+                s.component_edit = None;
+                out
             }
         ),
         cmd!("mask.move", "Move Mask", [], None, "{id?, to?: index (0 = top), delta?: ±n} — reorder the masks list", has_active, |s, p| {
