@@ -566,6 +566,9 @@ pub struct UiState {
     /// Pixel Values), and how it writes them.
     pub pixel_values: bool,
     pub pixel_format: PixelFormat,
+    /// The points pinned on photos, whose values stand under the strip.
+    #[serde(skip)]
+    pub pixel_pins: crate::pixel_pins::PixelPins,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lightcraft_engine::pipeline::Proof,
@@ -629,12 +632,15 @@ pub struct UiState {
     pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
-    /// focal length) or `date`.
+    /// focal length) or `date`; any other value is drawn as `filename`. Captions off is `show_filenames`.
     pub grid_info: String,
     /// Photo counts next to sources and albums in the left panel.
     pub show_counts: bool,
     /// Face / pet boxes (read from XMP) over the photo in the loupe.
     pub face_boxes: bool,
+    /// What the loupe toolbar says about who is in the photo on show (empty: nothing); set while it is drawn.
+    #[serde(skip)]
+    pub face_summary: String,
     /// The left sidebar's sections: their order, which are hidden and which are folded shut.
     pub sidebar: crate::sidebar::SidebarLayout,
     /// What settings files said before [`UiState::sidebar`]: the ids of the folded sections. Read
@@ -1022,6 +1028,16 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    /// The caption a Square Grid cell shows, as View ▸ Grid Info names it: `none` when captions are off,
+    /// else `exposure` or `date`, and `filename` for that and any other value (as the grid paints it).
+    pub(crate) fn grid_caption(&self) -> &str {
+        match self.grid_info.as_str() {
+            _ if !self.show_filenames => "none",
+            i @ ("exposure" | "date") => i,
+            _ => "filename",
+        }
+    }
+
     /// Older clients select a fixed ratio by sending `ui.set` only the numeric percentage.
     pub(crate) fn settle_click_zoom(&mut self, asked_for: &serde_json::Value) {
         if asked_for.get("clickZoom").is_some() && asked_for.get("clickZoomLastUsed").is_none() {
@@ -1232,6 +1248,7 @@ impl Default for UiState {
             scope_region: ScopeRegion::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
+            pixel_pins: Default::default(),
             soft_proof: false,
             proof: lightcraft_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
@@ -1258,6 +1275,7 @@ impl Default for UiState {
             grid_info: "filename".into(),
             show_counts: true,
             face_boxes: true,
+            face_summary: String::new(),
             sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
             sidebar_order_version: crate::sidebar::ORDER_VERSION,

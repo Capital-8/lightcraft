@@ -902,6 +902,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.mask_curve_drag = app.ui.mask_curve_drag.take();
                     u.keep_picked_aspect(&app.ui);
                     u.scope_region = app.ui.scope_region;
+                    u.pixel_pins = std::mem::take(&mut app.ui.pixel_pins);
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
@@ -910,13 +911,18 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // it may change what the views show; a hidden window needs a pass to tell
                     app.full_demand_stale = true;
                     app.end_stale_mask_preview();
+                    // now, as after a command: the next request can act on the selection before a frame is drawn
+                    let selected = crate::panels::compare::deselect_hidden(app);
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn
                         app.ui.note_right();
                     }
                     crate::i18n::set_language(app.ui.language);
                     ctx.request_repaint();
-                    ok(serde_json::to_value(&app.ui).unwrap_or_default())
+                    match selected {
+                        Ok(()) => ok(serde_json::to_value(&app.ui).unwrap_or_default()),
+                        Err(e) => err(e),
+                    }
                 }
                 Err(e) => err(e),
             }

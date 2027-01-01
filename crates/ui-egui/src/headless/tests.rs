@@ -682,6 +682,202 @@ fn clearing_the_loupe_filters_empties_the_search_field() {
     assert_eq!((h.app.ui.search.as_str(), h.app.session.filter.text.as_str()), ("", ""));
 }
 
+/// Hidden photos are never invisible: the grid has a chip that says how many and brings them back, and so does the
+/// loupe's pill, together with the filters it clears.
+#[test]
+fn the_grid_and_the_loupe_say_how_many_photos_are_hidden_and_show_them_again() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let all = h.app.session.visible_cloned();
+    let hide = json!({"command": "photo.hide", "params": {"ids": [all[0].0, all[1].0]}});
+    let press = |h: &mut Headless, id: &str| {
+        let r = h.request("ui.clickWidget", json!({"id": id}), t);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+        h.settle(SETTLE);
+    };
+    h.request("engine.execute", hide.clone(), t);
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible().len(), all.len() - 2);
+    press(&mut h, "chip:0");
+    assert_eq!(h.app.session.visible_cloned(), all, "the chip brings them back");
+    // by keyboard, and as a screen reader names it
+    h.view.ctx.enable_accesskit();
+    h.request("engine.execute", hide.clone(), t);
+    h.settle(SETTLE);
+    let on_the_chip = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref()?;
+        let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus)?;
+        let named = node.label().is_some_and(|l| l.starts_with("Show Hidden Photos") && l.contains("2 hidden"));
+        (named && node.role() == egui::accesskit::Role::Button).then_some(())
+    };
+    let reached = (0..80).any(|_| {
+        h.request("ui.key", json!({"key": "tab"}), t);
+        h.settle(SETTLE);
+        on_the_chip(&h).is_some()
+    });
+    assert!(reached, "Tab reaches the chip's button, named after what it does and how many are hidden");
+    h.request("ui.key", json!({"key": "enter"}), t);
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible_cloned(), all, "Enter on it shows them");
+    h.request("engine.execute", hide, t);
+    h.request("engine.execute", json!({"command": "library.filter", "params": {"text": "a"}}), t);
+    h.request("engine.execute", json!({"command": "view.detail"}), t);
+    h.settle(SETTLE);
+    let pill = h.view.accesskit.as_ref().and_then(|tree| {
+        let filtered =
+            |n: &egui::accesskit::Node| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("Filtered: "));
+        tree.nodes.iter().map(|(_, n)| n).find(|n| filtered(n)).map(|n| (n.label().map(str::to_owned), n.description().map(str::to_owned)))
+    });
+    let (name, what_it_does) = pill.expect("the pill is a button named as it reads");
+    assert!(name.is_some_and(|l| l.contains(" hidden")), "its name says how many photos are hidden");
+    assert!(
+        what_it_does.is_some_and(|d| d.contains("clear these filters") && d.contains("show the hidden photos")),
+        "and its description both actions"
+    );
+    press(&mut h, "loupe:filters");
+    assert_eq!(h.app.session.visible_cloned(), all, "the pill clears the filter and shows them");
+}
+
+/// A photo hidden while it is on screen leaves Compare, Survey, the second window it is locked in and the reference
+/// pane, and none of them takes it back from a selection that names it.
+#[test]
+fn a_hidden_photo_leaves_the_comparisons_and_the_locked_second_window() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        h.settle(SETTLE);
+        r
+    };
+    let shown =
+        |h: &Headless| -> Vec<u64> { h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("cull:").and_then(|n| n.parse().ok())).collect() };
+    run(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[0]}));
+    run(&mut h, "photo.setReference", json!({"id": ids[1]}));
+    run(&mut h, "view.secondWindow", json!({"show": true, "mode": "locked", "id": ids[1]}));
+    run(&mut h, "view.compare", json!({}));
+    assert!(shown(&h).contains(&ids[1]), "{:?}", shown(&h));
+    run(&mut h, "photo.hide", json!({"ids": [ids[1]]}));
+    let left = |h: &Headless, view: &str| {
+        let now = shown(h);
+        assert!(now.contains(&ids[0]) && !now.contains(&ids[1]), "{view}: {now:?}");
+    };
+    left(&h, "Compare");
+    assert!(crate::panels::second::photos_in_use(&mut h.app).is_empty(), "the second window no longer shows it");
+    run(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[0]}));
+    run(&mut h, "view.compare", json!({}));
+    left(&h, "Compare again");
+    run(&mut h, "view.survey", json!({}));
+    left(&h, "Survey");
+    for (command, id) in [("photo.setReference", ids[1]), ("compare.set", ids[1])] {
+        let r = run(&mut h, command, json!({"id": id}));
+        assert_eq!(r["ok"], false, "{command}: {r}");
+    }
+    run(&mut h, "library.showHidden", json!({}));
+    assert_eq!(crate::panels::second::photos_in_use(&mut h.app).len(), 1, "it comes back where it was locked");
+}
+
+/// A hidden photo that automation selects and makes active in Compare or Survey isn't on screen there, so the rating keys
+/// leave it alone and act on a photo that is.
+#[test]
+fn a_hidden_active_photo_is_not_rated_in_the_comparisons() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), t);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.settle(SETTLE);
+    };
+    let rating = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().rating;
+    run(&mut h, "photo.rate", json!({"ids": ids, "rating": 1}));
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
+    run(&mut h, "photo.hide", json!({"ids": [ids[1]]}));
+    for view in ["compare", "survey"] {
+        for selected in [&ids[..], &ids[1..]] {
+            let select = json!({"ids": selected, "active": ids[1]});
+            let rated = |h: &mut Headless, stars: u8| {
+                h.settle(SETTLE);
+                assert_eq!(rating(h, ids[1]), 1, "{view} {selected:?}: the hidden photo was rated");
+                let active = h.app.session.active().map(|id| id.0);
+                // (a survey of nothing but the hidden photo has no photo to rate)
+                assert_eq!(active.is_none(), view == "survey" && selected.len() == 1, "{view} {selected:?}: {active:?}");
+                if let Some(active) = active {
+                    assert!(h.app.widgets.iter().any(|(id, _)| *id == format!("cull:{active}")), "{view} {selected:?}: {active} is on screen");
+                    assert_eq!(rating(h, active), stars, "{view} {selected:?}: and is the one rated");
+                }
+            };
+            // selected before the view is set
+            run(&mut h, "view.detail", json!({}));
+            run(&mut h, "library.select", select.clone());
+            let r = h.request("ui.set", json!({"view": view}), t);
+            assert_eq!(r["ok"], true, "{r}");
+            h.request("ui.key", json!({"key": "3"}), t);
+            rated(&mut h, 3);
+            // in the view itself it can't be selected
+            assert!(h.app.run("library.select", select).is_err());
+            let _ = crate::menubar::run_item(&mut h.app, "photo.rate", json!({"rating": 4}));
+            rated(&mut h, 4);
+        }
+    }
+}
+
+/// The same when the script's next request comes before a frame is drawn.
+#[test]
+fn a_hidden_photo_is_not_rated_right_after_the_view_is_set() {
+    let mut h = demo([1200.0, 760.0]);
+    h.settle(SETTLE);
+    let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+    for view in ["compare", "survey"] {
+        let _ = h.app.run("view.detail", json!({}));
+        // (there are none the first time)
+        let _ = h.app.run("library.showHidden", json!({}));
+        for (command, params) in [
+            ("photo.rate", json!({"ids": ids, "rating": 1})),
+            ("photo.hide", json!({"ids": [ids[1]]})),
+            ("library.select", json!({"ids": ids, "active": ids[1]})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let set = h.send("ui.set", json!({"view": view})).unwrap();
+        let rate = h.send("engine.execute", json!({"command": "photo.rate", "params": {"rating": 3}})).unwrap();
+        h.settle(SETTLE);
+        assert!([set, rate].iter().all(|reply| reply.try_recv().is_ok_and(|r| r["ok"] == true)), "{view}");
+        let rating = |id| h.app.session.catalog.photo(id).unwrap().rating;
+        let active = h.app.session.active().expect("a photo on show");
+        assert_eq!((rating(active), rating(ids[1])), (3, 1), "{view}");
+    }
+}
+
+/// In Compare a script that selects a hidden photo is refused: nothing else is selected in its place, for the script's next
+/// command to act on.
+#[test]
+fn a_hidden_photo_cannot_be_selected_beside_the_compared_pair() {
+    let mut h = demo([1200.0, 760.0]);
+    let t = Duration::from_secs(10);
+    h.settle(SETTLE);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let mut run = |command: &str, params: serde_json::Value| h.request("engine.execute", json!({"command": command, "params": params}), t);
+    run("photo.hide", json!({"ids": [ids[2]]}));
+    run("library.select", json!({"ids": ids[..2]}));
+    run("view.compare", json!({}));
+    run("library.select", json!({"ids": [ids[0]]}));
+    let selection = |r: serde_json::Value| r["result"]["selection"].clone();
+    let before = selection(run("library.state", json!({})));
+    assert!(before.to_string().contains(&ids[0].to_string()), "{before}");
+    for select in [json!({"ids": [ids[2]]}), json!({"ids": [ids[0], ids[2]]}), json!({"ids": [ids[2]], "mode": "add"})] {
+        let r = run("library.select", select.clone());
+        assert_eq!(r["ok"], false, "{select}: {r}");
+        assert_eq!(selection(run("library.state", json!({}))), before, "{select}");
+    }
+    run("photo.delete", json!({}));
+    let deleted = ids.iter().map(|id| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().deleted);
+    assert_eq!(deleted.collect::<Vec<_>>(), [true, false, false]);
+}
+
 /// Esc in the search field gives back the search from before the edit, and the filter with it.
 #[test]
 fn escape_in_the_search_field_gives_back_the_search() {
@@ -7864,4 +8060,135 @@ fn desktop_host_asks_the_os_fallback_for_bengali() {
     }
     assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
     assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
+}
+
+/// The loupe toolbar says who is in the photo, follows every change to the faces and the photo on show, and a click
+/// on it does what the face-boxes button does.
+#[test]
+fn the_loupe_toolbar_says_who_is_in_the_photo() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).collect();
+    let (id, other) = (ids[0], ids[1]);
+    let face = |x: f64, name: Option<&str>| lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: x, y0: 0.2, x1: x + 0.1, y1: 0.4 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: name.map(str::to_string),
+        description: None,
+    };
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = vec![face(0.7, Some("Bruno")), face(0.4, None), face(0.1, Some("Amelia"))];
+    meta.regions.push(lightcraft_meta::Region { kind: lightcraft_meta::RegionKind::Pet, ..face(0.85, Some("Rex")) });
+    h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.face_summary, "Amelia, Bruno, 1 unnamed");
+    // naming the unnamed face (middle one, index 1) shows at once
+    h.app.session.execute("faces.setName", &json!({"id": id.0, "index": 1, "name": "Clara"})).unwrap();
+    h.step();
+    assert_eq!(h.app.ui.face_summary, "Amelia, Clara, Bruno");
+    // renaming, then un-naming
+    h.app.session.execute("faces.setName", &json!({"id": id.0, "index": 1, "name": "bruno"})).unwrap();
+    h.step();
+    assert_eq!(h.app.ui.face_summary, "Amelia, bruno");
+    h.app.session.execute("faces.setName", &json!({"id": id.0, "index": 0, "name": ""})).unwrap();
+    h.step();
+    assert_eq!(h.app.ui.face_summary, "Amelia, bruno, 1 unnamed");
+    // removing a face
+    h.app.session.execute("photo.removeRegion", &json!({"id": id.0, "index": 2})).unwrap();
+    h.step();
+    assert_eq!(h.app.ui.face_summary, "bruno, 1 unnamed");
+    h.app.session.execute("photo.removeRegion", &json!({"id": id.0, "index": 1})).unwrap();
+    h.step();
+    assert_eq!(h.app.ui.face_summary, "1 unnamed person");
+    // the text is shown whether the boxes are or not; a click on it toggles them
+    assert!(h.app.ui.face_boxes);
+    let r = h.request("ui.clickWidget", json!({"id": "faceSummary"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(!h.app.ui.face_boxes);
+    // and so does the keyboard, with the focus on it
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("face-summary")));
+    h.step();
+    h.request("ui.key", json!({"key": "Enter"}), t);
+    h.step();
+    assert!(h.app.ui.face_boxes, "Return on the focused line shows the boxes");
+    assert_eq!(h.app.ui.face_summary, "1 unnamed person");
+    // Tab goes as the controls stand: the face-boxes button, the line, then the rating pill
+    let focus_is = |h: &Headless, name: &str| {
+        let rec = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("a focused control");
+        h.app.widget_hits.iter().any(|(id, hit)| id == name && hit.id == rec.stop.id)
+    };
+    assert!(focus_is(&h, "faceSummary"), "the line has the focus");
+    h.request("ui.key", json!({"key": "Tab"}), t);
+    h.step();
+    assert!(focus_is(&h, "star:bottom:1"), "Tab goes from the line to the rating pill");
+    h.request("ui.key", json!({"key": "Tab", "shift": true}), t);
+    h.step();
+    assert!(focus_is(&h, "faceSummary"), "Shift+Tab comes back to the line");
+    h.request("ui.key", json!({"key": "Tab", "shift": true}), t);
+    h.step();
+    assert!(focus_is(&h, "icon:faceBoxes"), "and then to the face-boxes button");
+    // another photo, with no faces: nothing
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [other.0]}}), t);
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.face_summary, "");
+    let w = h.request("ui.widgets", json!({"filter": "faceSummary"}), t);
+    assert_eq!(w["result"].as_array().map(Vec::len), Some(0), "{w}");
+}
+
+/// The face-boxes button sits in the left-hand group after the sort button, the line about who is in the photo right
+/// of it and before the rating controls; in a narrow window the line shortens and goes before anything overlaps, and
+/// the button stays.
+#[test]
+fn the_face_boxes_button_and_its_text_sit_in_the_left_group() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1700.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = ["Amelia Hart", "Bruno Vale", "Alexandra Longname", "Maximilian Verylongname"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0: 0.1 * i as f64, y0: 0.2, x1: 0.1 * i as f64 + 0.05, y1: 0.4 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: Some((*n).to_string()),
+            description: None,
+        })
+        .collect();
+    h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let rect = |h: &mut Headless, name: &str| -> Option<[f64; 4]> {
+        let w = h.request("ui.widgets", json!({"filter": name}), t);
+        let r = w["result"].as_array()?.iter().find(|e| e["id"] == name)?["rect"].as_array()?.clone();
+        Some([r[0].as_f64()?, r[1].as_f64()?, r[2].as_f64()?, r[3].as_f64()?])
+    };
+    let (sort, button, text, pill, film) = (
+        rect(&mut h, "icon:sort").unwrap(),
+        rect(&mut h, "icon:faceBoxes").unwrap(),
+        rect(&mut h, "faceSummary").unwrap(),
+        rect(&mut h, "flag:pick").unwrap(),
+        rect(&mut h, "icon:filmstrip").unwrap(),
+    );
+    assert!(button[0] > sort[0] + sort[2], "after the sort button");
+    assert!(text[0] >= button[0] + button[2], "the text is right of the button");
+    assert!(text[0] + text[2] <= pill[0], "the text ends before the rating controls");
+    assert!(button[0] < pill[0] && film[0] > pill[0], "the button is not in the right-hand group");
+    // a window too narrow for the text: it goes, the button stays, the pill does not move over anything
+    h.request("ui.resize", json!({"width": 900, "height": 900}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert!(rect(&mut h, "icon:faceBoxes").is_some(), "the button stays");
+    if let (Some(text), Some(pill)) = (rect(&mut h, "faceSummary"), rect(&mut h, "flag:pick")) {
+        assert!(text[0] + text[2] <= pill[0], "no overlap");
+    }
+    assert_eq!(h.app.ui.face_summary, "Amelia Hart, Bruno Vale, Alexandra Longname, Maximilian Verylongname");
 }
