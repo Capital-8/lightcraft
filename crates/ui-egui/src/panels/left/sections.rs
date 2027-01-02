@@ -363,7 +363,8 @@ fn header_button(app: &LightcraftApp, section: SidebarSection) -> Option<HeaderB
 /// scrolled sideways.
 fn header_button_rect(ui: &egui::Ui, header: Rect) -> Rect {
     let right = visible_right(ui).min(header.right());
-    Rect::from_min_max(pos2(right - 50.0, header.top()), pos2(right, header.bottom()))
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight;
+    Rect::from_min_max(pos2(right - HEADER_BUTTON - gap, header.top()), pos2(right, header.bottom()))
 }
 
 /// Draw `button` at the end of `section`'s `header` and act on it.
@@ -442,12 +443,13 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None });
     }
     if entry("new-album", crate::i18n::tr("Create Smart Album…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::smart_rules(
+        let dialog = crate::state::Dialog::smart_rules(
             None,
             String::new(),
             lightcraft_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
             None,
-        ));
+        );
+        app.ui.dialog = Some(dialog.asked_in(app.session.library_generation()));
     }
     if entry("new-album", crate::i18n::tr("Create Smart Album from Filter…")).show(ui) {
         app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
